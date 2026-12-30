@@ -17,6 +17,9 @@
 //   3. A cursor JUMP hides the cursor and replaces it, for ~0.13 s, with a
 //      straight streak in the cursor's colour joining the old and new
 //      positions; the cursor then pops back at the destination (TRAIL_*).
+//   4. A move that lands on the start or end of a line runs past it and
+//      shakes back into place (WOBBLE_*). This one is taken from Thymer's
+//      web app, not the demo.
 //
 // Effect 1 is driven purely by the per-cell edit age Zonvie exposes
 // (iCellAge / zonvieCellAge): no feedback, no dependence on the previous
@@ -44,6 +47,7 @@
 const bool ENABLE_SMOKE = true;  // smoke puffs on typed and deleted glyphs
 const bool ENABLE_TRAIL = true;  // streak when the cursor jumps
 const bool ENABLE_GLOW  = true;  // cursor glow on dark themes
+const bool ENABLE_WOBBLE = true; // Insert mode: cursor shakes as it lands on a line's start or end, or on a new line
 
 // ---- tunables -------------------------------------------------------------
 
@@ -147,6 +151,49 @@ const float SHEAR_MAX        = 0.10;  // shear amount / cursor height
 const float SHEAR_DIR        = 1.0;   // +1: top edge leads
 const float STRETCH_MAX      = 0.55;  // symmetric stretch while moving, fraction of width
 const float CURSOR_RADIUS_PX = 1.5;
+
+// Cursor wobble: the tremor when a move lands on the START or END of a
+// line's text. Unlike the rest of this file it is not read off the demo
+// video but off Thymer itself — the caret animation in its web app, sampled
+// frame by frame from the running app (19 px caret). The caret, scaled about
+// its bottom centre, runs past that end and swings back, a damped
+// side-to-side shake of amplitude f:
+//     progress   0     .52     .72     .86    1
+//     scale x   .78   1.68     .86    1.06    1
+//     scale y  1.08    .72    1.12     .96    1
+//     shift x    0      f    -.28f    .10f    0
+// (live: +10.3, -2.2, +1.2 px, then rest). Progress is the elapsed fraction
+// pushed through cubic-bezier(.2,.8,.25,1), so nearly all of the travel
+// happens early and the rest is the settle.
+//
+// Two things differ from Thymer. It picks the shake by SPEED (>= 120 px/s,
+// f = 7-14 px by speed); a shader is not told when the previous move was,
+// so the move's LENGTH stands in: one-cell steps — typing — never shake.
+// And Thymer hides the caret during a long jump and reassembles it; here the
+// cursor always shows at once (see the trail above), so a long jump to a
+// line's end shakes like a short one.
+// The amplitude sits at the low end of Thymer's range. All of this plays in
+// Insert mode only (the bar cursor).
+//
+// A NEW LINE lands differently. Thymer throws the caret from the old line to
+// the new one as a blob and lets it splash down (470 ms through
+// cubic-bezier(.25,.7,.25,1)); the flight is not copied, for the same reason
+// as the long jump, only the landing — its keyframes from progress .48 on:
+//     progress  .48    .68    .84    1
+//     scale x   .5    1.72    .86    1
+//     scale y  1.5     .44   1.16    1
+//     shift y  -5      +3     -1     0   px of the 19 px caret, + is down
+// A shader cannot see the Enter key, so "a bar cursor went down one row"
+// stands in: Enter and `o`, and also a plain Down in Insert mode.
+// Every other move, and every move with ENABLE_WOBBLE off, only widens the
+// cursor by STRETCH_MAX.
+const float WOBBLE_DROP_S        = 0.39;    // new-line landing: length (the 470 ms less the flight)
+const float WOBBLE_DROP_FROM     = 0.167;   // time fraction of Thymer's animation where the landing starts
+const float WOBBLE_HIT_S         = 0.32;    // line-end shake: length
+const float WOBBLE_HIT_MIN_CELLS = 2.0;     // moves shorter than this many cell widths never shake
+const float WOBBLE_HIT_FULL_CELLS = 12.0;   // moves this long shake at full amplitude
+const float WOBBLE_HIT_MIN       = 0.26;    // shake amplitude f / cell height (Thymer: 7-14 px of 19, i.e. 0.37-0.74)
+const float WOBBLE_HIT_MAX       = 0.47;    // ... at full amplitude
 // Brightness of the cursor during the off phase of a `guicursor` blink, so
 // the blink dims the cursor instead of removing it; 0 hides it as Neovim
 // does. The colour is scaled, not blended with the background: Thymer's
@@ -203,6 +250,34 @@ bool cellHasInk(vec2 centrePx, vec3 paper) {
         if (distance(c, paper) > PUFF_INK_THRESH) return true;
     }
     return false;
+}
+
+// Does the cell `dx` columns from cell `c` show ink, judged against that
+// cell's own background?
+bool cellInkAt(vec2 c, float dx) {
+    vec2 cellMin = iGridOrigin + (c + vec2(dx, 0.0)) * iCellSize;
+    vec3 cellPaper = texture(iChannel0, (cellMin + iCellSize * 0.08) / iResolution.xy).rgb;
+    return cellHasInk(cellMin + iCellSize * 0.5, cellPaper);
+}
+
+// CSS cubic-bezier(x1, y1, x2, y2) at time fraction `x`: solve the curve's
+// x for the parameter by Newton steps, then read off y.
+float cssEase(float x, float x1, float y1, float x2, float y2) {
+    x = clamp(x, 0.0, 1.0);
+    float s = x;
+    for (int i = 0; i < 5; ++i) {
+        float om = 1.0 - s;
+        float xs = 3.0 * om * om * s * x1 + 3.0 * om * s * s * x2 + s * s * s;
+        float dxs = 3.0 * om * om * x1 + 6.0 * om * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2);
+        s = clamp(s - (xs - x) / max(dxs, 1e-4), 0.0, 1.0);
+    }
+    float om = 1.0 - s;
+    return 3.0 * om * om * s * y1 + 3.0 * om * s * s * y2 + s * s * s;
+}
+
+// How far `p` is through the keyframe span [a, b], clamped.
+float wobbleSpan(float p, float a, float b) {
+    return clamp((p - a) / (b - a), 0.0, 1.0);
 }
 
 // Paper and ink colours for the text row that contains cell row `c0.y`.
@@ -575,6 +650,13 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         // bottom; ADDING it to the sample coordinate displaces the drawn shape
         // by -off, so a positive SHEAR_DIR pushes the TOP edge in the
         // direction of travel.
+        // Taken before the shear: is this fragment anywhere the cursor can
+        // reach at its widest, tallest and furthest swing? Only those pay
+        // for the wobble's ink probes.
+        bool nearCursor =
+            abs(p.x - w * 0.5) <= w * 0.84 + WOBBLE_HIT_MAX * iCellSize.y + SHEAR_MAX * h + 2.0 &&
+            p.y >= -h * 1.5 - 0.3 * iCellSize.y - 2.0 && p.y <= 0.2 * iCellSize.y + 2.0;
+
         float off = p.y + h * 0.5;
         p.x += d * SHEAR_DIR * SHEAR_MAX * e * off;
 
@@ -583,9 +665,66 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         // wedge reads as a lean of its own — which makes the shear direction
         // impossible to judge. Keeping the stretch symmetric leaves the shear
         // as the only thing that carries a direction.
-        float grow = STRETCH_MAX * e * w * 0.5;
-        vec2 centre = vec2(w * 0.5, -h * 0.5);
-        vec2 halfSize = vec2(w * 0.5 + grow, h * 0.5);
+        //
+        // `squash` is the cursor's scale about its bottom centre and `swing`
+        // its sideways shift. A landing on an end of a line supplies both
+        // in place of the plain stretch.
+        vec2 squash = vec2(1.0 + STRETCH_MAX * e, 1.0);
+        float swing = 0.0;
+        float drop = 0.0;   // downward shift, for a landing on a new line
+        if (ENABLE_WOBBLE) {
+            float wobAge = iTime - iTimeCursorChange;
+            float moved = distance(iCurrentCursor.xy, iPreviousCursor.xy);
+            // Insert mode only, which a shader knows as the bar cursor: a
+            // block swinging about in Normal mode is not wanted.
+            if (nearCursor && iCurrentCursorStyle == 2 &&
+                iPreviousCursor.z > 0.0 && moved >= 1.0 &&
+                wobAge >= 0.0 && wobAge < max(WOBBLE_HIT_S, WOBBLE_DROP_S) &&
+                iCellSize.x > 0.0 && iCellSize.y > 0.0) {
+                // A new line: the cursor went down exactly one row. It lands
+                // like a drop — tall and thin a little above its place, flat
+                // on impact, one rebound.
+                vec2 mv = iCurrentCursor.xy - iPreviousCursor.xy;
+                bool dropped = abs(mv.y - iCellSize.y) < 0.5 * iCellSize.y;
+                if (dropped) {
+                    float q = cssEase(mix(WOBBLE_DROP_FROM, 1.0, wobAge / WOBBLE_DROP_S), 0.25, 0.7, 0.25, 1.0);
+                    vec3 k = mix(vec3(0.5, 1.5, -0.26), vec3(1.72, 0.44, 0.16), wobbleSpan(q, 0.48, 0.68));
+                    k = mix(k, vec3(0.86, 1.16, -0.05), wobbleSpan(q, 0.68, 0.84));
+                    k = mix(k, vec3(1.0, 1.0, 0.0), wobbleSpan(q, 0.84, 1.0));
+                    squash = k.xy;
+                    drop = k.z * iCellSize.y;
+                }
+                // Did the move land on an end of the line's text? End: the
+                // two cells after the cursor are empty and the cursor's
+                // cell or the one before it is not (the bar sits after the
+                // last glyph, or on it). Start: the cursor's cell has ink
+                // and the two before it have none. An empty line has no
+                // ends, as in Thymer.
+                float side = 0.0;
+                if (!dropped && moved >= WOBBLE_HIT_MIN_CELLS * iCellSize.x) {
+                    vec2 cc = floor((vec2(iCurrentCursor.x + 1.0, iCurrentCursor.y - 1.0) - iGridOrigin) / iCellSize);
+                    bool here = cellInkAt(cc, 0.0);
+                    if (!cellInkAt(cc, 1.0) && !cellInkAt(cc, 2.0)) {
+                        if (here || cellInkAt(cc, -1.0)) side = 1.0;
+                    } else if (here && !cellInkAt(cc, -1.0) && !cellInkAt(cc, -2.0)) {
+                        side = -1.0;
+                    }
+                }
+                if (side != 0.0) {
+                    float q = cssEase(wobAge / WOBBLE_HIT_S, 0.2, 0.8, 0.25, 1.0);
+                    float f = side * iCellSize.y * mix(WOBBLE_HIT_MIN, WOBBLE_HIT_MAX,
+                        smoothstep(WOBBLE_HIT_MIN_CELLS, WOBBLE_HIT_FULL_CELLS, moved / iCellSize.x));
+                    vec3 k = mix(vec3(0.78, 1.08, 0.0), vec3(1.68, 0.72, 1.0), wobbleSpan(q, 0.0, 0.52));
+                    k = mix(k, vec3(0.86, 1.12, -0.28), wobbleSpan(q, 0.52, 0.72));
+                    k = mix(k, vec3(1.06, 0.96, 0.10), wobbleSpan(q, 0.72, 0.86));
+                    k = mix(k, vec3(1.0, 1.0, 0.0), wobbleSpan(q, 0.86, 1.0));
+                    squash = k.xy;
+                    swing = k.z * f;
+                }
+            }
+        }
+        vec2 centre = vec2(w * 0.5 + swing, -h * 0.5 * squash.y + drop);
+        vec2 halfSize = vec2(w * 0.5 * squash.x, h * 0.5 * squash.y);
 
         float sd = sdRoundBox(p - centre, halfSize,
                               min(CURSOR_RADIUS_PX, min(halfSize.x, halfSize.y)));
