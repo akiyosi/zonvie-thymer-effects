@@ -578,9 +578,12 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
     // ---- cursor glow -----------------------------------------------------
     // Added light, so text and background around the cursor both brighten.
-    // The theme is judged from the background of the cursor's own cell
-    // (the frontend leaves the cursor to this shader, so that cell still
-    // shows its plain background).
+    // The theme is judged from the default background colour, not from a
+    // pixel under the cursor: the cursor's light is drawn by every window it
+    // reaches, and a window the cursor is not IN has anything at all at that
+    // spot. With the cursor on the ext-cmdline, the main window found its
+    // own text there, took the theme for a light one and drew no light, so
+    // the glow stopped dead at the cmdline's edge.
     if (ENABLE_GLOW && iCursorVisible != 0 && iCurrentCursor.z > 0.0 && iCurrentCursor.w > 0.0 &&
         iCellSize.y > 0.0) {
         vec2 gc = vec2(iCurrentCursor.x + iCurrentCursor.z * 0.5,
@@ -588,12 +591,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float sigma = GLOW_SIGMA_CELL * iCellSize.y;
         vec2 dg = fragCoord - gc;
         if (dot(dg, dg) < (GLOW_REACH_SIGMA * sigma) * (GLOW_REACH_SIGMA * sigma)) {
-            vec2 probe = vec2(iCurrentCursor.x, iCurrentCursor.y - iCurrentCursor.w) +
-                         iCellSize * 0.08;
-            vec4 cellBg = texture(iChannel0, probe / iResolution.xy);
-            // backTex is premultiplied; judge the straight colour.
-            vec3 bgStraight = cellBg.rgb / max(cellBg.a, 1e-3);
-            float luma = dot(bgStraight, vec3(0.2126, 0.7152, 0.0722));
+            float luma = dot(iBackgroundColor, vec3(0.2126, 0.7152, 0.0722));
             if (luma < GLOW_DARK_LUMA) {
                 float g = exp(-0.5 * dot(dg, dg) / (sigma * sigma));
                 // A lamp's light reads paler than the lamp itself: a fully

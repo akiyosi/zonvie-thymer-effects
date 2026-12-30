@@ -9,7 +9,7 @@ A custom GLSL post-process shader for [Zonvie](https://github.com/akiyosi/zonvie
 
 ## Requirements
 
-A Zonvie build with edit-effect shader support. The shader relies on Zonvie-specific inputs (`iCellAge`, `@zonvie-owns-cursor`, `ZONVIE_SHADER_ALPHA`), so it does not run in other terminals or GUIs.
+A Zonvie build with edit-effect shader support. The shader relies on Zonvie-specific inputs (`iCellAge`, `iBackgroundColor`, `@zonvie-owns-cursor`, `ZONVIE_SHADER_ALPHA`), so it does not run in other terminals or GUIs.
 
 ## Usage
 
